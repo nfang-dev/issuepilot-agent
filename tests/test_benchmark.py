@@ -153,3 +153,19 @@ def test_mining_rejects_cases_outside_the_rule(issue):
 def test_mining_docs_only_fix_without_blocking_label_is_negative():
     case = classify(gql_issue([("docs/index.md", 3, 1), ("README.md", 1, 0)], labels=("bug",)), "o", "r")
     assert case["kind"] == "negative" and case["expected_eligibility"] == "unsupported"
+
+
+def test_graph_rows_separate_first_attempt_from_repair():
+    from benchmark.harness import render_graph_markdown, score_graph_case
+
+    trace = {"status": "verified_fix", "detail": "", "totals": {"model_requests": 12, "input_tokens": 900,
+                                                                 "output_tokens": 100},
+             "path": ["reviewer [revise by static_checks]", "reviewer [approve by model]"],
+             "attempts": [{"verdict": "failed"}, {"verdict": "passed"}]}
+    row = score_graph_case(CASE, trace, {"eligibility": {"status": "eligible"}})
+    assert row["first_attempt_passed"] is False and row["final_passed"] is True
+    assert row["verdicts"] == ["failed", "passed"] and row["reviewer_revisions"] == 1
+    assert row["tokens"] == 1000 and row["eligibility_correct"] is True
+    markdown = render_graph_markdown([row], {"demo-1": "tests_failed"})
+    assert "first attempt: 0/1; after repair: 1/1" in markdown
+    assert "| demo-1 | tests_failed | verified_fix | 2 | failed -> passed | 1 |" in markdown

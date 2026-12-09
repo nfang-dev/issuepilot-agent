@@ -1,4 +1,4 @@
-# IssuePilot — AI-Assisted GitHub Bug Investigation (V5 URL-only Draft Fixes)
+# IssuePilot — AI-Assisted GitHub Bug Investigation and Repair (V6 LangGraph Repair Loop)
 
 A small but genuine **agentic AI** project: an LLM can choose which **read-only GitHub API tools** to call, inspect an issue and related source context, and produce an evidence-backed investigation report. Unlike document Q&A / RAG, this demonstrates multi-step tool use and a bounded agent execution loop.
 
@@ -13,6 +13,7 @@ A small but genuine **agentic AI** project: an LLM can choose which **read-only 
 - Restricts investigation to the requested repository; rejects path traversal and secret-like file paths.
 - Adds budgets (6 exploratory model rounds, 12 tool calls), caches repeated tool requests, and forces a final synthesis with tools disabled when a budget is reached. Reports and safe tool-call audit JSON are saved locally.
 - **V5:** from only an issue URL, an eligibility gate and a bounded file-discovery agent choose the source and test files for the source-grounded patch generator, with every stage pinned to one commit and explicit `unsupported` / `needs_review` outcomes.
+- **V6:** a LangGraph state machine that adds separate source-fix, regression-test, review and failure-analysis roles, a Docker-driven repair loop, human approval checkpoints that survive a restart, and per-node traces.
 - Automated offline tests for the GitHub API adapter, agent orchestration, safety controls, and budget handling; no API key needed for tests.
 
 ## Setup
@@ -56,6 +57,63 @@ issuepilot "https://github.com/OWNER/REPO/issues/NUMBER" --model gpt-5-mini
 ```
 
 The default model, `gpt-5-mini`, supports Responses tool calling. GitHub unauthenticated rate limits may interrupt large investigations; `GITHUB_TOKEN` is optional. See [OpenAI function calling](https://developers.openai.com/api/docs/guides/function-calling) and [GitHub REST API](https://docs.github.com/en/rest).
+
+## V6 LangGraph Repair Loop (draft → review → sandbox → repair)
+
+**Status:** Implemented with 20 deterministic offline tests (scripted model, synthetic projects, local pytest in place of Docker). **Not yet run live**; no repair rate is claimed.
+
+V5 stops at an unverified draft. Live run 1 showed why that is not enough: the source change was right, but the regression test sat in a base test class that another class inherits, so it also ran against the timed serializer and failed. A human had to move the test. V6 closes that loop:
+
+```bash
+pip install -e '.[dev]'
+issuepilot-graph "https://github.com/OWNER/REPO/issues/NUMBER" --clone
+# The run pauses before executing anything in Docker:
+issuepilot-graph --resume RUN_ID --decision approve      # or approve_all / reject
+issuepilot-graph --draw                                  # print the graph as Mermaid
+```
+
+```mermaid
+flowchart LR
+    S{{supervisor<br/>rule-based router}}
+    S --> T[triage<br/>V5 eligibility gate]
+    S --> I[investigator<br/>V5 discovery agent]
+    S --> P[patch_writer<br/>source files only]
+    S --> W[test_writer<br/>test files only]
+    S --> R[reviewer<br/>static checks + model]
+    S --> H[/human_review<br/>interrupt + checkpoint/]
+    S --> V[validator<br/>Docker: full + tests-only]
+    S --> F[failure_analyst<br/>blame source / test]
+    T & I & P & W & R & H & V & F --> S
+    S --> E([finalize])
+```
+
+**How it works.** Every worker returns to a `supervisor`, which reads the state and picks the next step. The supervisor is ordinary code (`supervise()` in `issuepilot/graph/graph.py`), not a model, so routing is deterministic, unit-tested and logged. Models are used only inside workers, each with one job, a strict JSON schema and its own budget:
+
+| Node | Model? | Job |
+| --- | --- | --- |
+| `triage`, `investigator` | yes (V5) | Reuse the V5 eligibility gate and evidence-validated file discovery at one pinned commit. |
+| `patch_writer` | yes | Exact anchored edits to the **source** files only. Anchor or syntax errors from `render_patch` are shown to the model once for a retry. |
+| `test_writer` | yes | Sees the source diff and adds one regression test to the **test** files only. Its instructions warn about inherited test classes. |
+| `reviewer` | static checks, then model | Deterministic checks run first: the fix must change library source, and a new test must exist and must not sit in a class that other test classes inherit (the live run 1 bug, now caught before execution). Blocking findings skip the model. Otherwise the model approves or names the part to revise (`source` or `test`). At most 2 revisions per attempt. |
+| `human_review` | no | `interrupt()` pauses the graph; the state is checkpointed to SQLite so the answer can come from a later process. |
+| `validator` | no | Runs the existing Docker sandbox twice: the full draft (suite must pass) and the **test hunks alone on the unfixed source (must fail)**. |
+| `failure_analyst` | rule or model | If the new test also passes without the fix, the test is blamed by rule. Otherwise the model reads the pytest tail and blames `source`, `test`, `both` or `environment`. Only the blamed part is redrafted, with the diagnosis as feedback. |
+
+**Human checkpoints.** The graph pauses (exit code 6) when eligibility says `needs_review`, when discovery is not confident (the human can confirm or override the files; overrides are checked against the pinned tree), and before every Docker run unless `--auto-approve-execution` is given. `approve_all` approves the rest of the repair loop. Every answer is kept in `human_log`.
+
+**Outcomes.** `verified_fix` (0) is used only when the patched suite passes **and** the new test fails on the unfixed source. Others: `draft_ready` (0, reviewed but not executed), `unsupported` (3), `needs_review` (4), `patch_failed` (5), `awaiting_human` (6), `repair_exhausted` (7, default 2 repair rounds), `validation_inconclusive` (8, broken baseline or Docker error), `stopped_by_human` (9).
+
+**Outputs** in `issuepilot-runs/RUN_ID/`: `fix.patch`, `manifest.json` (same schema as V4/V5, so `issuepilot.sandbox` provenance checks are unchanged), `run.json` (decisions, attempts and human answers; never fetched source text), and `trace.json` (executed path, per-node calls, seconds and tokens, one row per attempt).
+
+**Benchmark.** `python benchmark/run_graph.py --cases benchmark/holdout.json --v5-results benchmark/results-holdout/summary.json` runs the same pre-registered cases and reports first-attempt versus after-repair results next to the V5 outcome. Not run yet.
+
+**What the tests cover** (`tests/test_graph.py`): a first draft verified by both sandbox runs; a wrong source fix diagnosed and rewritten while the passing test is kept; a regression test that passes without the fix rejected by rule; the repair budget; the inherited-test static check sending a draft back before any execution; reviewer revisions routed to the named role; checker retries inside a writer; pause before execution and resume from a SQLite checkpoint with a new runtime and no replayed model calls; rejecting execution; stopping at eligibility; human file overrides and their validation; and the CLI pause/resume cycle. They check orchestration when the scripted model behaves as written; they are **not** evidence of live model quality.
+
+**Design choices.**
+- *Why LangGraph:* V5 was a straight line. A repair loop needs cycles, state shared between roles, pausing for a person and resuming later. LangGraph's `StateGraph`, `interrupt()` and checkpointers give those directly, and the existing V5 stages are reused as nodes.
+- *Rule-based supervisor:* a model router would add cost and a new way to fail; the next step is fully determined by the state.
+- *Separate source and test roles:* each sees only the files it may change, so a failure can be blamed on one part and only that part redrafted.
+- *Tests-only run:* "the suite passes" is weak evidence. Requiring the new test to fail without the fix rules out tests that do not exercise the bug.
 
 ## V5 URL-only Draft Fixes (automatic eligibility + file discovery)
 
@@ -220,7 +278,7 @@ flowchart TD
 
 ## Design choices
 
-- **One agent** rather than simulated multi-agent roles: one real tool loop is easier to verify.
+- **One agent per step until V5**: one real tool loop is easier to verify. V6 adds separate roles only where a failure can be pinned on one of them (source fix vs regression test), and keeps routing in plain code.
 - **No RAG dependency**: this is explicitly about live API tool use, not vector-based document retrieval.
 - **Read-only GitHub tools**: the Agent cannot post comments, open PRs or edit remote issues. Patch suggestions are generated text files only. The **separate opt-in sandbox** executes reviewed local Python tests inside Docker; it never writes to a remote repository.
 - **Evidence-aware**: links must come from tool results; the prompt tells the model to acknowledge uncertainty.
@@ -248,6 +306,7 @@ A manual live run was completed on November 5, 2026 (US Pacific time), using the
 - [x] Run a pre-registered holdout set (13 cases, 6 new repositories) and an LLM-only localization baseline. Combined with the dev set: 12/12 root-cause files located, 5 Docker-validated fixes that all pass upstream regression tests; the baseline matched localization on these small repos (see [benchmark](benchmark/README.md)).
 - [ ] Evaluate localization on larger repositories where a single prompt cannot see the right file; relax sandbox staging for binary test fixtures.
 - [ ] Run the V5 URL-only pipeline live on several more public issues (including closed issues pinned with `--revision` to the commit before their fix); record eligibility decisions, selected files versus the files the real fix touched, and failure reasons.
+- [ ] Run V6 live on the holdout set and compare first-attempt and after-repair results with V5.
 - [ ] Review `tool-trace.json` for exact call sequence, failures, and token usage; record latency.
 - [ ] Compare against a one-shot issue summarization baseline and score evidence grounding and proposed fixes.
 
@@ -260,6 +319,10 @@ A manual live run was completed on November 5, 2026 (US Pacific time), using the
 What V5 adds, in wording that matches what is currently tested (offline only):
 
 > Built a URL-only pipeline that gates GitHub issues for eligibility and runs a bounded tool-calling agent to locate source and test files at a pinned commit, validating its structured selections against tool evidence before source-grounded diff generation; covered with deterministic tests across synthetic multi-project fixtures.
+
+What V6 adds, in wording that matches what is currently tested (offline only):
+
+> Extended the pipeline into a LangGraph repair loop with separate source-fix, regression-test, review and failure-analysis roles, a rule-based supervisor, Docker validation that also checks the new test fails without the fix, and human approval checkpoints persisted to SQLite; covered with deterministic tests of review, repair and pause/resume paths.
 
 ## Development
 

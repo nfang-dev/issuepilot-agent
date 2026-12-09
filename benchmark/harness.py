@@ -178,3 +178,49 @@ def render_markdown(summary: dict, rows: list[dict]) -> str:
             r["outcome"], r["failure_reason"].replace("|", "/").replace("\n", " ")[:160],
         ]) + " |")
     return "\n".join(lines) + "\n"
+
+
+# ------------------------------------------------------------ V6 (LangGraph)
+
+def score_graph_case(case: dict, trace: dict, run: dict) -> dict:
+    """One row for the V6 repair loop: did the first draft pass, and did repair help?"""
+    attempts = trace.get("attempts") or []
+    eligibility = (run.get("eligibility") or {}).get("status")
+    return {
+        "id": case["id"],
+        "expected_eligibility": case["expected_eligibility"],
+        "raw_eligibility": eligibility,
+        "eligibility_correct": eligibility == case["expected_eligibility"] if eligibility else None,
+        "status": trace.get("status"),
+        "attempts": len(attempts),
+        "first_attempt_passed": attempts[0]["verdict"] == "passed" if attempts else None,
+        "final_passed": trace.get("status") == "verified_fix",
+        "verdicts": [a["verdict"] for a in attempts],
+        "reviewer_revisions": sum(1 for p in trace.get("path", []) if p.startswith("reviewer [revise")),
+        "model_requests": trace.get("totals", {}).get("model_requests", 0),
+        "tokens": trace.get("totals", {}).get("input_tokens", 0) + trace.get("totals", {}).get("output_tokens", 0),
+        "detail": (trace.get("detail") or "")[:200],
+    }
+
+
+def render_graph_markdown(rows: list[dict], v5_outcomes: dict[str, str] | None = None) -> str:
+    """Per-case V6 results next to the V5 single-shot outcome for the same case, if available."""
+    v5_outcomes = v5_outcomes or {}
+    eligible = [r for r in rows if r["expected_eligibility"] == "eligible"]
+    first = sum(bool(r["first_attempt_passed"]) for r in eligible)
+    final = sum(r["final_passed"] for r in eligible)
+    lines = [
+        "# IssuePilot V6 (LangGraph repair loop) benchmark results", "",
+        f"Eligible cases verified on the first attempt: {first}/{len(eligible)}; "
+        f"after repair: {final}/{len(eligible)}. 'Verified' means the patched suite passes AND "
+        "the new regression test fails on the unfixed source.", "",
+        "| Case | V5 outcome | V6 status | Attempts | Verdicts | Reviewer revisions | Model requests | Tokens |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for r in rows:
+        lines.append("| " + " | ".join([
+            r["id"], v5_outcomes.get(r["id"], "-"), str(r["status"]), str(r["attempts"]),
+            " -> ".join(r["verdicts"]) or "-", str(r["reviewer_revisions"]),
+            str(r["model_requests"]), str(r["tokens"]),
+        ]) + " |")
+    return "\n".join(lines) + "\n"

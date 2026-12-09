@@ -234,3 +234,6 @@ issuepilot-fix.patch
 issuepilot-patch-manifest.json
 issuepilot-run.json
 benchmark/checkouts/
+
+# V6 run folders (checkpoints, drafts, traces)
+issuepilot-runs/

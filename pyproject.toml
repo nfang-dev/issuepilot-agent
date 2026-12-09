@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "A read-only GitHub issue investigation agent with real LLM tool calling"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["openai>=1.80", "requests>=2.31"]
+dependencies = ["openai>=1.80", "requests>=2.31", "langgraph>=1.0", "langgraph-checkpoint-sqlite>=2.0"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
@@ -16,6 +16,7 @@ dev = ["pytest>=8"]
 [project.scripts]
 issuepilot = "issuepilot.cli:main"
 issuepilot-fix = "issuepilot.patch_generator:main"
+issuepilot-graph = "issuepilot.graph.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["issuepilot*"]
