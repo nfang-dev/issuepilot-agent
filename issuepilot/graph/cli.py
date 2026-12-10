@@ -71,6 +71,9 @@ def _report(outcome: Outcome, out: Path) -> None:
     print(f"Status: {outcome.status}")
     if outcome.state.get("detail"):
         print(f"Detail: {outcome.state['detail']}")
+    if outcome.status == "patch_failed":
+        for rejected in outcome.state.get("rejected_drafts", []):
+            print(f"\nRejected {rejected['role']} draft:\n{rejected['error']}")
     if outcome.pending:
         question = outcome.pending
         print(f"\nWaiting for a decision ({question['kind']}): {question['question']}")

@@ -51,6 +51,7 @@ class RepairState(TypedDict, total=False):
     manifest: dict | None
     review: dict | None
     review_rounds: int
+    rejected_drafts: Annotated[list[dict], operator.add]  # checker errors, kept for debugging
 
     # Validation and repair
     validation: dict | None
@@ -76,7 +77,7 @@ def initial_state(issue_url: str, revision: str | None = None) -> RepairState:
         issue_url=issue_url, revision=revision, eligibility=None, discovery=None,
         source_files=[], test_files=[], sources={}, source_edits=None, test_edits=None,
         plan_summary="", feedback={"source": [], "test": []}, patch=None, manifest=None,
-        review=None, review_rounds=0, validation=None, repair_rounds=0, attempts=[],
+        review=None, review_rounds=0, rejected_drafts=[], validation=None, repair_rounds=0, attempts=[],
         pending=None, approvals={}, human_log=[], next="", status=None, detail="", events=[],
     )
 
@@ -88,6 +89,9 @@ def public_record(state: dict[str, Any]) -> dict:
     hidden = {"sources", "issue", "comments", "patch", "source_edits", "test_edits", "next"}
     record = {k: v for k, v in state.items() if k not in hidden}
     record["patch_sha256"] = sha256_text(state["patch"]) if state.get("patch") else None
+    # Checker messages only; the code excerpts shown to the model stay out of the record.
+    record["rejected_drafts"] = [{"role": r["role"], "error": r["error"].splitlines()[0]}
+                                 for r in state.get("rejected_drafts", [])]
     record["warning"] = ("Model-drafted changes. A passing sandbox run is evidence, not proof; "
                          "review the diff before opening a pull request.")
     return record

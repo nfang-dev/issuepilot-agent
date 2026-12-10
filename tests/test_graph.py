@@ -429,3 +429,33 @@ def test_docker_validator_runs_tests_only_after_a_full_pass(tmp_path, monkeypatc
                                                             "baseline": {"passed": True}})
     assert verdict(validation.DockerValidator(tmp_path).validate("FULL", "TESTS", {})) == "failed"
     assert calls == [1]  # no tests-only run after a failed full run
+
+
+# ------------------------------------------- writer self-correction on syntax
+
+BROKEN_STRING = {"path": PARSER, "old": "        elif char == delimiter:\n",
+                 # JSON "\n" decoded into a real newline inside the string literal
+                 "new": "        elif char == delimiter and not in_quotes:  # '\n'\n", "reason": "x"}
+
+
+def test_syntax_error_retry_shows_the_broken_lines():
+    client = model(("source", edits(BROKEN_STRING)), ("source", edits(GOOD_FIX)),
+                   ("test", edits(GOOD_TEST)), ("review", approve()))
+    outcome = run(runtime(client))
+    assert outcome.status == DRAFT_READY
+    retry = [r for r in client.requests if role_of(r) == "source"][1]["input"][0]["content"]
+    assert "unterminated string literal" in retry
+    assert "> " in retry and "# '" in retry  # numbered excerpt with the marked line
+    assert "JSON escaping of backslashes" in retry
+    assert "write it as \\\\n in JSON" in client.requests[-4]["instructions"]
+    assert outcome.state["rejected_drafts"][0]["role"] == "patch_writer"
+
+
+def test_writer_gives_up_after_three_rejected_drafts_and_keeps_them():
+    client = model(*[("source", edits(BROKEN_STRING))] * 3)
+    outcome = run(runtime(client))
+    assert outcome.status == "patch_failed"
+    assert len(outcome.state["rejected_drafts"]) == 3
+    assert "line " in outcome.state["rejected_drafts"][0]["error"]
+    record = public_record(outcome.state)
+    assert all("\n" not in r["error"] for r in record["rejected_drafts"])  # excerpts stay out of run.json

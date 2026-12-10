@@ -201,10 +201,17 @@ def patch_writer(state: RepairState, rt: Runtime) -> dict:
             rt.meter, rt.model, state["issue"], state["sources"], state["source_files"],
             state.get("test_files", []), context, feedback.get("source", []))
     except ValueError as exc:
-        return _done(PATCH_FAILED, f"Source fix rejected by the patch checker: {exc}")
+        return {**_done(PATCH_FAILED, f"Source fix rejected by the patch checker: {exc}"),
+                "rejected_drafts": _rejections("patch_writer", exc)}
     feedback["source"] = []
     return {"source_edits": edits, "plan_summary": summary, "feedback": feedback,
+            "rejected_drafts": [{"role": "patch_writer", "error": e} for e in retries],
             "_note": f"{len(edits)} edits" + (f", {len(retries)} checker retries" if retries else "")}
+
+
+def _rejections(role: str, exc: Exception) -> list[dict]:
+    errors = getattr(exc, "errors", None) or [str(exc)]
+    return [{"role": role, "error": e[:2000]} for e in errors]
 
 
 def test_writer(state: RepairState, rt: Runtime) -> dict:
@@ -218,7 +225,8 @@ def test_writer(state: RepairState, rt: Runtime) -> dict:
     except ValueError as exc:
         # No test yet: the reviewer's static check will send this back with the reason.
         feedback["test"] = [f"Previous test edits were rejected: {str(exc)[:300]}"]
-        return {"test_edits": [], "feedback": feedback, "_note": "no valid test edits"}
+        return {"test_edits": [], "feedback": feedback, "rejected_drafts": _rejections("test_writer", exc),
+                "_note": "no valid test edits"}
     feedback["test"] = []
     return {"test_edits": edits, "feedback": feedback, "_note": f"{len(edits)} edits"}
 
